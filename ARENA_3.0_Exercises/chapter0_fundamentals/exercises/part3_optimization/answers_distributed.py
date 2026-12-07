@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Literal
 from dataclasses import dataclass
 import wandb
+from jaxtyping import Float
 
 IN_COLAB = "google.colab" in sys.modules
 assert not IN_COLAB, "Should be doing these exercises in VS Code"
@@ -327,19 +328,75 @@ class DistResNetTrainer:
         self.trainset = CIFAR10(train=True)
         self.testset = CIFAR10(train=False)
 
-    def training_step(self, imgs: Tensor, labels: Tensor) -> Tensor:
-        pass
+        self.train_sampler = t.utils.data.DistributedSampler(
+            dataset = self.trainset,
+            num_replicas = self.args.world_size, # we'll divide each batch up into this many random sub-batches
+            rank=self.rank, # this determines which sub-batch this process gets
+        )
+
+        # Step 4. get dataloader
+        self.train_loader = t.utils.data.DataLoader(dataset=self.trainset,
+                                                    batch_size=self.args.batch_size, # this is the sub-batch size, i.e., the batch size that each GPU gets
+                                                    sampler=self.train_sampler,
+                                                    shuffle=True,
+                                                    pin_memory=True # page-locked host memory makes the CPU -> GPU copy async and faster. For small dataset, may not make a difference
+                                                    )
+        self.test_loader = t.utils.data.DataLoader(datset=self.testset,
+                                                   batch_size=self.args.batch_size,
+                                                   shuffle=False)
+
+        self.log = {'loss': [], 'accuracy': []}
+        self.example_seen = 0
+
+    def training_step(self, 
+                      imgs: Float[Tensor, "b c h w"], 
+                      labels: Float[Tensor, "b"]) -> Tensor:
+        # Step 1. Convert cpu to gpu
+        imgs = imgs.to(self.device)
+        labels = labels.to(self.device)
+
+        # Step 2. Train - forward pass
+        logits = self.model(imgs)
+        loss = t.nn.functional.cross_entropy(logits, labels)
+
+        # Step 3. Train - backward pass
+        loss.backward()
+        self.optimizer.step()
+        self.optimizer.zero_grad()
+
+        log_loss = loss.cpu().numpy()
+
+        self.example_seen += imgs.size(0)
+        wandb.log(data={'loss': log_loss}, step=self.example_seen)
+        self.log['loss'].append(log_loss)
+
 
     @t.inference_mode()
     def evaluate(self) -> float:
         pass
 
     def train(self):
-        pass
+        self.model = self.model.to(self.device)
+
+        for epoch in self.args.epochs:
+            self.model.train()
+            for imgs, labels in self.train_loader:
+
 
 def dist_train_resnet_from_scratch(rank, world_size):
     dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
     args = DistResNetTrainingArgs(world_size=world_size, use_wandb=False)
     trainer = DistResNetTrainer(args, rank)
-    trainer.train()
+    try:
+        trainer.train()
+    finally:
+        wandb.teardown()
+        wandb.finish()
     dist.destroy_process_group()
+
+if MAIN:
+    world_size = t.cuda.device_count()
+    mp.spawn(fn=dist_train_resnet_from_scratch, 
+             args=(world_size,),
+             nprocs=world_size,
+             join=True)
