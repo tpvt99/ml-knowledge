@@ -6,10 +6,11 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import Tensor
 from pathlib import Path
-from typing import Callable, Iterable, Literal
+from typing import Callable, Iterable, Literal, Tuple
 from dataclasses import dataclass
 import wandb
 from jaxtyping import Float
+from tqdm import tqdm
 
 IN_COLAB = "google.colab" in sys.modules
 assert not IN_COLAB, "Should be doing these exercises in VS Code"
@@ -17,7 +18,7 @@ assert not IN_COLAB, "Should be doing these exercises in VS Code"
 # Make sure exercises are in the path
 chapter = "chapter0_fundamentals"
 section = "part3_optimization"
-root_dir = next(p for p in Path.cwd().parents if (p / chapter).exists())
+root_dir = next(p for p in Path(__file__).parents if (p / chapter).exists())
 exercises_dir = root_dir / chapter / "exercises"
 section_dir = exercises_dir / section
 if str(exercises_dir) not in sys.path:
@@ -66,9 +67,10 @@ def send_receive(rank, world_size):
 
     dist.destroy_process_group()
 
-if MAIN:
-    world_size = 3
-    mp.spawn(fn=send_receive, args=(world_size,), nprocs=world_size, join=True)
+# Comment to run end-to-end
+#if MAIN:
+    #world_size = 3
+    #mp.spawn(fn=send_receive, args=(world_size,), nprocs=world_size, join=True)
 
 #%%
 def send_receive_nccl(rank, world_size):
@@ -91,11 +93,12 @@ def send_receive_nccl(rank, world_size):
     dist.destroy_process_group()
 
 
-if MAIN:
-    assert t.cuda.is_available()
-    assert t.cuda.device_count() > 1, "This example requires at least 2 GPUS per machine"
-    world_size = 2
-    mp.spawn(fn=send_receive_nccl, args=(world_size,), nprocs=world_size, join=True)
+# Comment to run end-to-end
+#if MAIN:
+    #assert t.cuda.is_available()
+    #assert t.cuda.device_count() > 1, "This example requires at least 2 GPUS per machine"
+    #world_size = 2
+    #mp.spawn(fn=send_receive_nccl, args=(world_size,), nprocs=world_size, join=True)
 
 # %%
 # Just so easy to get vast.ai gpus for training. 
@@ -129,8 +132,9 @@ def broadcast(tensor: Tensor, rank: int, world_size: int, src: int=0):
         #print(f"{rank=} received tensor {tensor=}")
 
 
-if MAIN:
-    tests.test_broadcast(broadcast, WORLD_SIZE)
+# Comment to run end-to-end
+#if MAIN:
+    #tests.test_broadcast(broadcast, WORLD_SIZE)
 
 #%%
 def reduce(tensor, rank, world_size, dst=0, op: Literal["sum", "mean"]="sum"):
@@ -222,9 +226,10 @@ def all_reduce(tensor, rank, world_size, op: Literal["sum", "mean"] = "sum"):
     # reduce -> broadcast, centered at rank 0
         
 
-if MAIN:
-    tests.test_reduce(reduce, WORLD_SIZE)
-    tests.test_all_reduce(all_reduce, WORLD_SIZE)
+# Comment to run end-to-end
+#if MAIN:
+    #tests.test_reduce(reduce, WORLD_SIZE)
+    #tests.test_all_reduce(all_reduce, WORLD_SIZE)
 
 # %%
 class SimpleModel(t.nn.Module):
@@ -257,14 +262,15 @@ def run_simple_model(rank, world_size):
 
     dist.destroy_process_group()
 
-if MAIN:
-    world_size = 2
-    mp.spawn(
-        run_simple_model,
-        args=(world_size,),
-        nprocs=world_size,
-        join=True
-    )
+# Comment to run end-to-end
+#if MAIN:
+    #world_size = 2
+    #mp.spawn(
+        #run_simple_model,
+        #args=(world_size,),
+        #nprocs=world_size,
+        #join=True
+    #)
 # %%
 def get_untrained_resnet(n_classes: int) -> ResNet34:
     """
@@ -273,7 +279,6 @@ def get_untrained_resnet(n_classes: int) -> ResNet34:
     resnet = ResNet34()
     resnet.out_layers[-1] = Linear(resnet.out_features_per_group[-1], n_classes)
     return resnet
-
 
 @dataclass
 class ResNetFinetuningArgs:
@@ -298,10 +303,10 @@ class DistResNetTrainingArgs(WandbResNetFinetuningArgs):
 class DistResNetTrainer:
     args: DistResNetTrainingArgs
 
-    def __init__(self, args: DistResNetTrainingArgs, rank: int):
+    def __init__(self, args: DistResNetTrainingArgs, rank: int, use_cuda: bool):
         self.args = args
         self.rank = rank
-        self.device = t.device(f"cuda:{rank}")
+        self.device = t.device(f"cuda:{rank}") if use_cuda else t.device("cpu")
 
     def pre_training_setup(self):
         """
@@ -316,10 +321,16 @@ class DistResNetTrainer:
             mode = "online" if self.args.use_wandb else "disabled"
         )
 
-        wandb.log(data = self.model, log="all", log_freq=50)
-
         # Step 1. model
         self.model = get_untrained_resnet(n_classes = self.args.n_classes)
+        self.model = self.model.to(self.device)
+        # Because each self.model is different in spwan() so we need to sync weights
+        # so that model's param is EXACTLY THE SAME
+        for param in self.model.parameters():
+            broadcast(tensor=param.grad, rank=self.rank, world_size=self.args.world_size, src=0)
+            #param.grad.data.copy_() no need this as it is in-placed copy
+        wandb.watch(self.model, log="all", log_freq=50) # .watch not .log
+
         # Step 2. optimizer
         self.optimizer = t.optim.AdamW(params = self.model.parameters(),
                                        lr = self.args.learning_rate,
@@ -338,22 +349,26 @@ class DistResNetTrainer:
         self.train_loader = t.utils.data.DataLoader(dataset=self.trainset,
                                                     batch_size=self.args.batch_size, # this is the sub-batch size, i.e., the batch size that each GPU gets
                                                     sampler=self.train_sampler,
-                                                    shuffle=True,
+                                                    #shuffle=True, cannot have shuffle when having sampler
                                                     pin_memory=True # page-locked host memory makes the CPU -> GPU copy async and faster. For small dataset, may not make a difference
                                                     )
-        self.test_loader = t.utils.data.DataLoader(datset=self.testset,
+        self.test_loader = t.utils.data.DataLoader(dataset=self.testset,
                                                    batch_size=self.args.batch_size,
                                                    shuffle=False)
 
         self.log = {'loss': [], 'accuracy': []}
         self.example_seen = 0
 
+        # For gpu syncing of number of example seens across gpu
+        self.example_seen_gpus = t.tensor(0.0).to(self.device)
+
     def training_step(self, 
                       imgs: Float[Tensor, "b c h w"], 
                       labels: Float[Tensor, "b"]) -> Tensor:
-        # Step 1. Convert cpu to gpu
+        # Step 1. Convert cpu to gpu then transform on GPU
         imgs = imgs.to(self.device)
         labels = labels.to(self.device)
+        imgs = IMAGENET_TRANSFORM(imgs)
 
         # Step 2. Train - forward pass
         logits = self.model(imgs)
@@ -361,32 +376,127 @@ class DistResNetTrainer:
 
         # Step 3. Train - backward pass
         loss.backward()
+        # Have to sync gpu for sum of grad
+        for param in self.model.parameters():
+            all_reduce(param.grad, rank=self.rank, world_size=self.args.world_size, op='sum')
         self.optimizer.step()
         self.optimizer.zero_grad()
 
-        log_loss = loss.cpu().numpy()
-
-        self.example_seen += imgs.size(0)
-        wandb.log(data={'loss': log_loss}, step=self.example_seen)
-        self.log['loss'].append(log_loss)
-
+        return loss
 
     @t.inference_mode()
-    def evaluate(self) -> float:
-        pass
+    def evaluate(self) -> Tuple[float, float]:
+        self.model.eval()
 
+        running_loss = 0
+        running_accuracy = 0
+
+        test_example_seen = t.tensor(0).to(self.device)
+        running_loss_gpus = t.tensor(0).to(self.device)
+        running_accuracy_gpus = t.tensor(0).to(self.device)
+        pbar = tqdm(self.test_loader, desc=f"Validation")
+        for imgs, labels in pbar:
+            # Step 1. Convert cpu to gpu and transform on GPU
+            imgs = imgs.to(self.device)
+            labels = labels.to(self.device)
+            imgs = IMAGENET_TRANSFORM(imgs)
+            # Step 2. Forward pass
+            logits = self.model(imgs)
+            loss = t.nn.functional.cross_entropy(logits, labels)
+            accuracy = (logits.argmax(dim=-1) == labels).float().sum()
+
+            # Loss is mean so we recover by multiplication
+            running_loss += loss.cpu().item() * imgs.size(0)
+            # Accuracy is sum so we just add
+            running_accuracy += accuracy.item()
+
+            # for synchonorization of gpus
+            test_example_seen += imgs.size(0)
+            all_reduce(test_example_seen, self.rank, self.args.world_size, 'sum')
+            running_loss_gpus += loss * imgs.size(0)
+            all_reduce(running_loss_gpus, self.rank, self.args.world_size, 'sum')
+            running_accuracy_gpus += accuracy
+            all_reduce(running_accuracy_gpus, self.rank, self.args.world_size, 'sum')
+
+            pbar.set_postfix(val_loss=f"{loss.item():.3f}", 
+                             val_accuracy=f"{accuracy / imgs.size(0)}")
+
+        running_loss = running_loss / len(self.test_loader.dataset)
+        running_accuracy = running_accuracy / len(self.test_loader.dataset)
+        running_loss_gpu = running_accuracy_gpus / test_example_seen
+        running_accuracy_gpu = running_accuracy_gpus / test_example_seen
+
+        wandb.log(data={
+            'val_loss_gpu': running_loss_gpu,
+            'val_accuracy_gpu': running_accuracy_gpu
+        }, step = test_example_seen.item())
+
+        return [running_loss, running_accuracy, running_loss_gpu, running_accuracy_gpu]
+        
     def train(self):
-        self.model = self.model.to(self.device)
+        self.pre_training_setup()
 
-        for epoch in self.args.epochs:
+        for epoch in range(self.args.epochs):
             self.model.train()
-            for imgs, labels in self.train_loader:
 
+            running_loss = 0
+            running_loss_gpus = 0
+            pbar = tqdm(self.train_loader, desc=f"Training {epoch+1}/{self.args.epochs}")
+            for imgs, labels in pbar:
+                loss = self.training_step(imgs=imgs, labels=labels)
+                log_loss = loss.cpu().item()
+
+                # self.example_seen can be seen as global_step
+                self.example_seen += imgs.size(0)
+                running_loss += log_loss * imgs.size(0) # loss is mean, so we need to multiply back
+
+                # Log loss per step
+                wandb.log(data={'loss': log_loss}, step=self.example_seen)
+                self.log['loss'].append(log_loss)
+                pbar.set_postfix(loss=f"{log_loss:.3f}")
+
+                # Syncing train's loss of all gpus and log to wandb
+                all_reduce(loss, rank=self.rank, world_size=self.args.world_size, op='sum')
+                self.example_seen_gpus += imgs.size(0)
+                all_reduce(self.example_seen_gpus, self.rank, self.args.world_size, op='sum')
+                wandb.log(data={'loss_across_gpu': f"{loss:.4f}"}, step=self.example_seen_gpus.item())
+
+                running_loss_gpus += loss.item() * self.example_seen_gpus.item()
+
+            # Running loss is sum of all sample's loss, so need to divide the train loss
+            train_loss = running_loss / len(self.train_loader.dataset)
+            val_loss, val_accuracy, val_loss_gpu, val_accuracy_gpu = self.evaluate()
+
+            self.log['accuracy'].append(val_loss)
+            wandb.log(data={
+                'epoch':epoch+1, 
+                'train_loss': train_loss, 
+                'val_loss': val_loss,
+                'val_accuracy': val_accuracy,
+                'val_loss_GPUUU': val_loss_gpu,
+                'val_accuracy_GPUUU': val_accuracy_gpu}, 
+                step = self.example_seen)
+
+            # tqdm write clean summary below completed bar without breaking layout
+            tqdm.write(f"Epoch {epoch+1}/{self.args.epochs} Summary | Train loss {train_loss}"\
+                       f" Val loss {val_loss} Val accuracy {val_accuracy}")
+
+            # I wonder if I log separately val accuracy then what happens
+            # Haha actually each log(data=) is one table so nothing interesting for this separate log
+            #wandb.log(data={'validation_accuracy': val_accuracy},
+                      #step = self.example_seen)
 
 def dist_train_resnet_from_scratch(rank, world_size):
-    dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
-    args = DistResNetTrainingArgs(world_size=world_size, use_wandb=False)
-    trainer = DistResNetTrainer(args, rank)
+    use_cuda = t.cuda.is_available() and t.cuda.device_count() >= world_size
+    dist.init_process_group(backend="nccl" if use_cuda else "gloo", rank=rank, world_size=world_size)
+
+    device = t.device(f"cuda:{rank}") if use_cuda else t.device("cpu")
+
+    if use_cuda:
+        t.cuda.set_device(device)
+
+    args = DistResNetTrainingArgs(world_size=world_size, use_wandb=True)
+    trainer = DistResNetTrainer(args, rank, use_cuda)
     try:
         trainer.train()
     finally:
@@ -395,8 +505,24 @@ def dist_train_resnet_from_scratch(rank, world_size):
     dist.destroy_process_group()
 
 if MAIN:
-    world_size = t.cuda.device_count()
+    world_size = max(t.cuda.device_count(), 1) # I need to use max(.., 1) because for machine without gpu, no cuda so without max, it won't spawn anything to train
+    #assert world_size >= 4 # probablly comment out on real gpu so it is real parallel training
     mp.spawn(fn=dist_train_resnet_from_scratch, 
              args=(world_size,),
              nprocs=world_size,
              join=True)
+
+#%%
+#epochs = 10
+#data = t.randn(100,10)
+#from tqdm import tqdm
+#import time
+
+#for epoch in range(epochs):
+    #pbar = tqdm(data, desc = f"Training {epoch}|{epochs}", leave=True, dynamic_ncols=True)
+    #for x in pbar:
+        #pbar.set_postfix(loss=f"{x.mean().item():.3f}")
+        #time.sleep(0.01)
+    #pbar.write(f"EPoch {epoch+1} Summary: Train 0.3 Val 0.7")
+
+# %%
