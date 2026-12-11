@@ -321,14 +321,20 @@ class DistResNetTrainer:
             mode = "online" if self.args.use_wandb else "disabled"
         )
 
+        # Because we want to log customly we need to define metric
+        wandb.define_metric("examples_seen_local")
+        wandb.define_metric("examples_seen_global")
+        wandb.define_metric("loss_local", step_metric = "examples_seen_local")
+        wandb.define_metric("loss_global", step_metric = "examples_seen_global")
+        wandb.define_metric("val*", step_metric = "examples_seen_global")
+
         # Step 1. model
         self.model = get_untrained_resnet(n_classes = self.args.n_classes)
         self.model = self.model.to(self.device)
         # Because each self.model is different in spwan() so we need to sync weights
         # so that model's param is EXACTLY THE SAME
         for param in self.model.parameters():
-            broadcast(tensor=param.grad, rank=self.rank, world_size=self.args.world_size, src=0)
-            #param.grad.data.copy_() no need this as it is in-placed copy
+            broadcast(tensor=param.data, rank=self.rank, world_size=self.args.world_size, src=0)
         wandb.watch(self.model, log="all", log_freq=50) # .watch not .log
 
         # Step 2. optimizer
@@ -357,10 +363,7 @@ class DistResNetTrainer:
                                                    shuffle=False)
 
         self.log = {'loss': [], 'accuracy': []}
-        self.example_seen = 0
-
-        # For gpu syncing of number of example seens across gpu
-        self.example_seen_gpus = t.tensor(0.0).to(self.device)
+        self.examples_seen_local = 0
 
     def training_step(self, 
                       imgs: Float[Tensor, "b c h w"], 
@@ -392,8 +395,8 @@ class DistResNetTrainer:
         running_accuracy = 0
 
         test_example_seen = t.tensor(0).to(self.device)
-        running_loss_gpus = t.tensor(0).to(self.device)
-        running_accuracy_gpus = t.tensor(0).to(self.device)
+        running_loss_gpus = t.tensor(0.0).to(self.device)
+        running_accuracy_gpus = t.tensor(0.0).to(self.device)
         pbar = tqdm(self.test_loader, desc=f"Validation")
         for imgs, labels in pbar:
             # Step 1. Convert cpu to gpu and transform on GPU
@@ -442,26 +445,36 @@ class DistResNetTrainer:
             running_loss = 0
             running_loss_gpus = 0
             pbar = tqdm(self.train_loader, desc=f"Training {epoch+1}/{self.args.epochs}")
+
+            tempCount = 0
             for imgs, labels in pbar:
                 loss = self.training_step(imgs=imgs, labels=labels)
                 log_loss = loss.cpu().item()
 
                 # self.example_seen can be seen as global_step
-                self.example_seen += imgs.size(0)
+                self.examples_seen_local += imgs.size(0)
                 running_loss += log_loss * imgs.size(0) # loss is mean, so we need to multiply back
 
                 # Log loss per step
-                wandb.log(data={'loss': log_loss}, step=self.example_seen)
+                wandb.log(data={'loss_local': log_loss, "examples_seen_local":self.examples_seen_local})
                 self.log['loss'].append(log_loss)
                 pbar.set_postfix(loss=f"{log_loss:.3f}")
 
                 # Syncing train's loss of all gpus and log to wandb
-                all_reduce(loss, rank=self.rank, world_size=self.args.world_size, op='sum')
-                self.example_seen_gpus += imgs.size(0)
-                all_reduce(self.example_seen_gpus, self.rank, self.args.world_size, op='sum')
-                wandb.log(data={'loss_across_gpu': f"{loss:.4f}"}, step=self.example_seen_gpus.item())
+                loss_to_sync = t.tensor(running_loss).to(self.device)
+                all_reduce(loss_to_sync, rank=self.rank, world_size=self.args.world_size, op='sum')
 
-                running_loss_gpus += loss.item() * self.example_seen_gpus.item()
+                example_seen_to_sync = t.tensor(self.examples_seen_local).to(self.device)
+                all_reduce(example_seen_to_sync, self.rank, self.args.world_size, op='sum')
+                wandb.log(data={'loss_global': loss_to_sync.item(), "examples_seen_global":example_seen_to_sync}) # wandb does not plot string, dont use f"{.4f}"
+
+                running_loss_gpus += loss_to_sync.item()
+
+                print(f"examples_seen_local {self.examples_seen_local=} and {example_seen_to_sync=} {loss_to_sync}")
+
+                tempCount+=1
+                if tempCount==10:
+                    break
 
             # Running loss is sum of all sample's loss, so need to divide the train loss
             train_loss = running_loss / len(self.train_loader.dataset)
@@ -497,20 +510,20 @@ def dist_train_resnet_from_scratch(rank, world_size):
 
     args = DistResNetTrainingArgs(world_size=world_size, use_wandb=True)
     trainer = DistResNetTrainer(args, rank, use_cuda)
-    try:
-        trainer.train()
-    finally:
-        wandb.teardown()
-        wandb.finish()
+    trainer.train()
     dist.destroy_process_group()
 
 if MAIN:
     world_size = max(t.cuda.device_count(), 1) # I need to use max(.., 1) because for machine without gpu, no cuda so without max, it won't spawn anything to train
     #assert world_size >= 4 # probablly comment out on real gpu so it is real parallel training
-    mp.spawn(fn=dist_train_resnet_from_scratch, 
-             args=(world_size,),
-             nprocs=world_size,
-             join=True)
+    try:
+        mp.spawn(fn=dist_train_resnet_from_scratch, 
+                args=(world_size,),
+                nprocs=world_size,
+                join=True)
+    finally:
+        wandb.teardown()
+        wandb.finish()
 
 #%%
 #epochs = 10
