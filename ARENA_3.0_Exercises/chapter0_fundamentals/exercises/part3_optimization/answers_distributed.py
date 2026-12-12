@@ -426,8 +426,7 @@ class DistResNetTrainer:
             global_accuracy = t.tensor(running_accuracy).to(self.device)
             all_reduce(global_accuracy, self.rank, self.args.world_size, 'sum')
 
-            pbar.set_postfix(val_loss=f"{loss.item():.3f}", 
-                             val_accuracy=f"{accuracy:.3f}")
+            pbar.set_postfix(val_loss=f"{loss.item():.3f}", val_accuracy=f"{accuracy:.3f}", ex_local=test_example_seen, ex_global=len(self.test_loader.dataset))
 
         running_loss = running_loss / len(self.test_loader.dataset)
         running_accuracy = running_accuracy / len(self.test_loader.dataset)
