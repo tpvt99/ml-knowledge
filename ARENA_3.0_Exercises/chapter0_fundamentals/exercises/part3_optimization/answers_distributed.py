@@ -298,7 +298,7 @@ class WandbResNetFinetuningArgs(ResNetFinetuningArgs):
 @dataclass
 class DistResNetTrainingArgs(WandbResNetFinetuningArgs):
     world_size: int = 1
-    wandb_project: str | None = "day3-resnet-dist-training"
+    wandb_project: str | None = "day3-resnet-dist-training6"
 
 class DistResNetTrainer:
     args: DistResNetTrainingArgs
@@ -325,7 +325,8 @@ class DistResNetTrainer:
         wandb.define_metric("examples_seen_local")
         wandb.define_metric("examples_seen_global")
         wandb.define_metric("loss_local", step_metric = "examples_seen_local")
-        wandb.define_metric("loss_global", step_metric = "examples_seen_global")
+        wandb.define_metric("loss_global_sum", step_metric = "examples_seen_global")
+        wandb.define_metric("loss_global_mean", step_metric = "examples_seen_global")
         wandb.define_metric("val*", step_metric = "examples_seen_global")
 
         # Step 1. model
@@ -394,10 +395,11 @@ class DistResNetTrainer:
         running_loss = 0
         running_accuracy = 0
 
-        test_example_seen = t.tensor(0).to(self.device)
+        test_example_seen = 0
         running_loss_gpus = t.tensor(0.0).to(self.device)
         running_accuracy_gpus = t.tensor(0.0).to(self.device)
-        pbar = tqdm(self.test_loader, desc=f"Validation")
+
+        pbar = tqdm(self.test_loader, desc=f"Validation", disable = (self.rank != 0))
         for imgs, labels in pbar:
             # Step 1. Convert cpu to gpu and transform on GPU
             imgs = imgs.to(self.device)
@@ -406,35 +408,32 @@ class DistResNetTrainer:
             # Step 2. Forward pass
             logits = self.model(imgs)
             loss = t.nn.functional.cross_entropy(logits, labels)
-            accuracy = (logits.argmax(dim=-1) == labels).float().sum()
+            accuracy = (logits.argmax(dim=-1) == labels).float().mean()
 
             # Loss is mean so we recover by multiplication
-            running_loss += loss.cpu().item() * imgs.size(0)
-            # Accuracy is sum so we just add
-            running_accuracy += accuracy.item()
+            running_loss += loss.item() * imgs.size(0)
+            running_accuracy += accuracy.item() * imgs.size(0)
 
             # for synchonorization of gpus
             test_example_seen += imgs.size(0)
-            all_reduce(test_example_seen, self.rank, self.args.world_size, 'sum')
-            running_loss_gpus += loss * imgs.size(0)
-            all_reduce(running_loss_gpus, self.rank, self.args.world_size, 'sum')
-            running_accuracy_gpus += accuracy
-            all_reduce(running_accuracy_gpus, self.rank, self.args.world_size, 'sum')
+            global_example = t.tensor(test_example_seen).to(self.device)
+            all_reduce(global_example, self.rank, self.args.world_size, 'sum')
+
+            global_loss = t.tensor(running_loss).to(self.device)
+            all_reduce(global_loss, self.rank, self.args.world_size, 'sum')
+
+            global_accuracy = t.tensor(running_accuracy).to(self.device)
+            all_reduce(global_accuracy, self.rank, self.args.world_size, 'sum')
 
             pbar.set_postfix(val_loss=f"{loss.item():.3f}", 
-                             val_accuracy=f"{accuracy / imgs.size(0)}")
+                             val_accuracy=f"{accuracy:.3f}")
 
         running_loss = running_loss / len(self.test_loader.dataset)
         running_accuracy = running_accuracy / len(self.test_loader.dataset)
-        running_loss_gpu = running_accuracy_gpus / test_example_seen
-        running_accuracy_gpu = running_accuracy_gpus / test_example_seen
+        global_loss = global_loss / global_example
+        global_accuracy = global_accuracy / global_example
 
-        wandb.log(data={
-            'val_loss_gpu': running_loss_gpu,
-            'val_accuracy_gpu': running_accuracy_gpu
-        }, step = test_example_seen.item())
-
-        return [running_loss, running_accuracy, running_loss_gpu, running_accuracy_gpu]
+        return [running_loss, running_accuracy, global_loss, global_accuracy]
         
     def train(self):
         self.pre_training_setup()
@@ -443,10 +442,8 @@ class DistResNetTrainer:
             self.model.train()
 
             running_loss = 0
-            running_loss_gpus = 0
-            pbar = tqdm(self.train_loader, desc=f"Training {epoch+1}/{self.args.epochs}")
+            pbar = tqdm(self.train_loader, desc=f"Training {epoch+1}/{self.args.epochs}", dynamic_ncols=True, disable = (self.rank != 0))
 
-            tempCount = 0
             for imgs, labels in pbar:
                 loss = self.training_step(imgs=imgs, labels=labels)
                 log_loss = loss.cpu().item()
@@ -456,43 +453,37 @@ class DistResNetTrainer:
                 running_loss += log_loss * imgs.size(0) # loss is mean, so we need to multiply back
 
                 # Log loss per step
-                wandb.log(data={'loss_local': log_loss, "examples_seen_local":self.examples_seen_local})
+                wandb.log(data={'loss_local': log_loss, "examples_seen_local": self.examples_seen_local})
                 self.log['loss'].append(log_loss)
                 pbar.set_postfix(loss=f"{log_loss:.3f}")
 
                 # Syncing train's loss of all gpus and log to wandb
-                loss_to_sync = t.tensor(running_loss).to(self.device)
-                all_reduce(loss_to_sync, rank=self.rank, world_size=self.args.world_size, op='sum')
+                global_loss = t.tensor(running_loss).to(self.device) # it is = sum loss of all samples
+                all_reduce(global_loss, rank=self.rank, world_size=self.args.world_size, op='sum')
 
                 example_seen_to_sync = t.tensor(self.examples_seen_local).to(self.device)
                 all_reduce(example_seen_to_sync, self.rank, self.args.world_size, op='sum')
-                wandb.log(data={'loss_global': loss_to_sync.item(), "examples_seen_global":example_seen_to_sync}) # wandb does not plot string, dont use f"{.4f}"
-
-                running_loss_gpus += loss_to_sync.item()
-
-                print(f"examples_seen_local {self.examples_seen_local=} and {example_seen_to_sync=} {loss_to_sync}")
-
-                tempCount+=1
-                if tempCount==10:
-                    break
+                wandb.log(data={'loss_global_sum': global_loss.item(), "examples_seen_global":example_seen_to_sync.item()}) # wandb does not plot string, dont use f"{.4f}"
+                wandb.log(data={'loss_global_mean': global_loss.item() / example_seen_to_sync.item(), "examples_seen_global":example_seen_to_sync})
 
             # Running loss is sum of all sample's loss, so need to divide the train loss
-            train_loss = running_loss / len(self.train_loader.dataset)
-            val_loss, val_accuracy, val_loss_gpu, val_accuracy_gpu = self.evaluate()
+            train_loss_local = running_loss / len(self.train_loader.dataset) # a python number
+            train_loss_global = global_loss / example_seen_to_sync # still a torch
+            val_loss, val_accuracy, val_loss_global, val_accuracy_global = self.evaluate()
 
             self.log['accuracy'].append(val_loss)
             wandb.log(data={
-                'epoch':epoch+1, 
-                'train_loss': train_loss, 
+                'epoch':epoch+1, # so if you dont define 'epoch', it use default step as in 'examples_seen_local' and 'examples_seen_global'
                 'val_loss': val_loss,
                 'val_accuracy': val_accuracy,
-                'val_loss_GPUUU': val_loss_gpu,
-                'val_accuracy_GPUUU': val_accuracy_gpu}, 
-                step = self.example_seen)
+                'val_loss_global': val_loss_global,
+                'val_accuracy_global': val_accuracy_global})
 
             # tqdm write clean summary below completed bar without breaking layout
-            tqdm.write(f"Epoch {epoch+1}/{self.args.epochs} Summary | Train loss {train_loss}"\
-                       f" Val loss {val_loss} Val accuracy {val_accuracy}")
+            tqdm.write(f"Epoch {epoch+1}/{self.args.epochs} Summary | Local Train loss {train_loss_local:.3f} "\
+                        f"Global Train loss {train_loss_global:.3f} "
+                        f"Local Val loss {val_loss:.3f} Local Val Acc {val_accuracy:.3f} "\
+                        f"Global Val Loss {val_loss_global:.3f} Global Val Acc {val_accuracy_global:.3f}", disable=(self.rank != 0))
 
             # I wonder if I log separately val accuracy then what happens
             # Haha actually each log(data=) is one table so nothing interesting for this separate log
