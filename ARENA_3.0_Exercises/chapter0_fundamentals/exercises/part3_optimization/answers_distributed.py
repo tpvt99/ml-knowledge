@@ -298,7 +298,7 @@ class WandbResNetFinetuningArgs(ResNetFinetuningArgs):
 @dataclass
 class DistResNetTrainingArgs(WandbResNetFinetuningArgs):
     world_size: int = 1
-    wandb_project: str | None = "day3-resnet-dist-training6"
+    wandb_project: str | None = "day3-resnet-dist-training10"
 
 class DistResNetTrainer:
     args: DistResNetTrainingArgs
@@ -318,7 +318,8 @@ class DistResNetTrainer:
             project = self.args.wandb_project,
             name = self.args.wandb_name,
             config = self.args,
-            mode = "online" if self.args.use_wandb else "disabled"
+            group="dist-3-training",
+            mode = "online" if (self.args.use_wandb) else "disabled" # hmm i like the visualization of 4 gpus run together, it beautiful
         )
 
         # Because we want to log customly we need to define metric
@@ -438,10 +439,10 @@ class DistResNetTrainer:
     def train(self):
         self.pre_training_setup()
 
+        running_loss = 0
         for epoch in range(self.args.epochs):
             self.model.train()
 
-            running_loss = 0
             pbar = tqdm(self.train_loader, desc=f"Training {epoch+1}/{self.args.epochs}", dynamic_ncols=True, disable = (self.rank != 0))
 
             for imgs, labels in pbar:
@@ -455,7 +456,6 @@ class DistResNetTrainer:
                 # Log loss per step
                 wandb.log(data={'loss_local': log_loss, "examples_seen_local": self.examples_seen_local})
                 self.log['loss'].append(log_loss)
-                pbar.set_postfix(loss=f"{log_loss:.3f}")
 
                 # Syncing train's loss of all gpus and log to wandb
                 global_loss = t.tensor(running_loss).to(self.device) # it is = sum loss of all samples
@@ -464,10 +464,13 @@ class DistResNetTrainer:
                 example_seen_to_sync = t.tensor(self.examples_seen_local).to(self.device)
                 all_reduce(example_seen_to_sync, self.rank, self.args.world_size, op='sum')
                 wandb.log(data={'loss_global_sum': global_loss.item(), "examples_seen_global":example_seen_to_sync.item()}) # wandb does not plot string, dont use f"{.4f}"
-                wandb.log(data={'loss_global_mean': global_loss.item() / example_seen_to_sync.item(), "examples_seen_global":example_seen_to_sync})
+                wandb.log(data={'loss_global_mean': global_loss.item() / example_seen_to_sync.item(), "examples_seen_global":example_seen_to_sync.item()})
+
+                pbar.set_postfix(loss=f"{log_loss:.3f}", ex_local=f"{self.examples_seen_local}", ex_global=example_seen_to_sync.item(), 
+                                dataset=len(self.train_loader.dataset))
 
             # Running loss is sum of all sample's loss, so need to divide the train loss
-            train_loss_local = running_loss / len(self.train_loader.dataset) # a python number
+            train_loss_local = running_loss / self.examples_seen_local # a python number. I was wrong when /self.train_loader because train_loader is all GPUs
             train_loss_global = global_loss / example_seen_to_sync # still a torch
             val_loss, val_accuracy, val_loss_global, val_accuracy_global = self.evaluate()
 
@@ -480,10 +483,11 @@ class DistResNetTrainer:
                 'val_accuracy_global': val_accuracy_global})
 
             # tqdm write clean summary below completed bar without breaking layout
-            tqdm.write(f"Epoch {epoch+1}/{self.args.epochs} Summary | Local Train loss {train_loss_local:.3f} "\
-                        f"Global Train loss {train_loss_global:.3f} "
-                        f"Local Val loss {val_loss:.3f} Local Val Acc {val_accuracy:.3f} "\
-                        f"Global Val Loss {val_loss_global:.3f} Global Val Acc {val_accuracy_global:.3f}", disable=(self.rank != 0))
+            if self.rank == 0:
+                tqdm.write(f"Epoch {epoch+1}/{self.args.epochs} Summary | Local Train loss {train_loss_local:.3f} "\
+                            f"Global Train loss {train_loss_global:.3f} "
+                            f"Local Val loss {val_loss:.3f} Local Val Acc {val_accuracy:.3f} "\
+                            f"Global Val Loss {val_loss_global:.3f} Global Val Acc {val_accuracy_global:.3f}")
 
             # I wonder if I log separately val accuracy then what happens
             # Haha actually each log(data=) is one table so nothing interesting for this separate log
@@ -499,22 +503,22 @@ def dist_train_resnet_from_scratch(rank, world_size):
     if use_cuda:
         t.cuda.set_device(device)
 
-    args = DistResNetTrainingArgs(world_size=world_size, use_wandb=True)
-    trainer = DistResNetTrainer(args, rank, use_cuda)
-    trainer.train()
-    dist.destroy_process_group()
+    try: # I was wrong to put try/finally in MAIN. it should be here as each process owns wandb, cuda context and it needs to clean on its own
+        args = DistResNetTrainingArgs(world_size=world_size, use_wandb=True)
+        trainer = DistResNetTrainer(args, rank, use_cuda)
+        trainer.train()
+    finally:
+        wandb.finish()
+        wandb.teardown()
+        dist.destroy_process_group()
 
 if MAIN:
     world_size = max(t.cuda.device_count(), 1) # I need to use max(.., 1) because for machine without gpu, no cuda so without max, it won't spawn anything to train
     #assert world_size >= 4 # probablly comment out on real gpu so it is real parallel training
-    try:
-        mp.spawn(fn=dist_train_resnet_from_scratch, 
-                args=(world_size,),
-                nprocs=world_size,
-                join=True)
-    finally:
-        wandb.teardown()
-        wandb.finish()
+    mp.spawn(fn=dist_train_resnet_from_scratch, 
+            args=(world_size,),
+            nprocs=world_size,
+            join=True)
 
 #%%
 #epochs = 10
