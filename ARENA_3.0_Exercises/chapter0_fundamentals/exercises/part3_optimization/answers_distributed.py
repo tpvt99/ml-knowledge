@@ -284,8 +284,8 @@ def get_untrained_resnet(n_classes: int) -> ResNet34:
 @dataclass
 class ResNetFinetuningArgs:
     n_classes: int = 10
-    batch_size: int = 128
-    epochs: int = 3
+    batch_size: int = 64
+    epochs: int = 30
     learning_rate: float = 1e-3
     weight_decay: float = 0.0
 
@@ -300,6 +300,7 @@ class WandbResNetFinetuningArgs(ResNetFinetuningArgs):
 class DistResNetTrainingArgs(WandbResNetFinetuningArgs):
     world_size: int = 1
     wandb_project: str | None = "day3-resnet-dist-training11"
+    wandb_name: str = "4gpu-2060"
 
 class DistResNetTrainer:
     args: DistResNetTrainingArgs
@@ -556,7 +557,6 @@ def dist_train_resnet_from_scratch(rank, world_size):
 
 if MAIN:
     world_size = max(t.cuda.device_count(), 1) # I need to use max(.., 1) because for machine without gpu, no cuda so without max, it won't spawn anything to train
-    #assert world_size >= 4 # probablly comment out on real gpu so it is real parallel training
     mp.spawn(fn=dist_train_resnet_from_scratch, 
             args=(world_size,),
             nprocs=world_size,
